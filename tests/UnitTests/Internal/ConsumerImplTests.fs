@@ -10,6 +10,7 @@ open pulsar.proto
 open Pulsar.Client.Api
 open Pulsar.Client.Common
 open Pulsar.Client.Internal
+open Pulsar.Client.Transaction
 open Pulsar.Client.UnitTests.Internal.ConnectionHandlerTests
 open Pulsar.Client.UnitTests.Internal.LocalBroker
 open Pulsar.Client.UnitTests.Internal.ProducerImplTests
@@ -566,5 +567,121 @@ let tests =
                 return ()
             finally
                 write.TrySetResult() |> ignore
+        }
+    ]
+
+// records the acknowledgements the consumer tells it about, like the one an interceptor that keeps per-message
+// state until the acknowledgement relies on
+type private AckRecordingInterceptor() =
+    member val AckMessageIds = ResizeArray<MessageId>() with get
+    member val AckCumulativeMessageIds = ResizeArray<MessageId>() with get
+    member val AckExceptions = ResizeArray<exn>() with get
+
+    interface IConsumerInterceptor<byte[]> with
+        member this.Dispose() = ()
+        member this.BeforeConsume(_, message) = message
+        member this.OnAcknowledge(_, messageId, ex) =
+            lock this.AckMessageIds (fun () ->
+                this.AckMessageIds.Add(messageId)
+                if not (isNull ex) then this.AckExceptions.Add(ex))
+        member this.OnAcknowledgeCumulative(_, messageId, _) =
+            lock this.AckCumulativeMessageIds (fun () -> this.AckCumulativeMessageIds.Add(messageId) |> ignore)
+        member this.OnNegativeAcksSend(_, _) = ()
+        member this.OnAckTimeoutSend(_, _) = ()
+
+type private TxnAckFixture =
+    { Broker: BrokerConnection
+      Consumer: ConsumerImpl<byte[]>
+      Interceptor: AckRecordingInterceptor
+      Txn: Transaction
+      MsgId: MessageId }
+
+let private withTxnAckFixture (body: TxnAckFixture -> Task) =
+    task {
+        use broker = new BrokerConnection(clientConfig)
+        let interceptor = new AckRecordingInterceptor()
+        let! (starting: Task<ConsumerImpl<byte[]>>) =
+            broker.CreateConsumer(consumerConfig, interceptors = ConsumerInterceptors<byte[]>([| interceptor |]))
+        let! (subscribe: BaseCommand) = broker.ReadCommand()
+        Expect.equal subscribe.``type`` BaseCommand.Type.Subscribe "Expected subscription"
+        do! succeed broker subscribe.Subscribe.RequestId
+        let! (consumer: ConsumerImpl<byte[]>) = starting.WaitAsync(testTimeout)
+
+        // a transaction whose operations complete at once, as the coordinator's would after it accepted them
+        let txnOperations =
+            { AddPublishPartitionToTxn = fun _ -> Task.FromResult()
+              AddSubscriptionToTxn = fun _ -> Task.FromResult()
+              Commit = fun _ -> Task.FromResult()
+              Abort = fun _ -> Task.FromResult() }
+        let txn = Transaction(TimeSpan.FromMinutes(1.0), txnOperations, { MostSigBits = 1UL; LeastSigBits = 2UL })
+        let msgId = { LedgerId = %1L; EntryId = %1L; Type = Single; Partition = -1; TopicName = %""; ChunkMessageIds = None }
+        do! body { Broker = broker; Consumer = consumer; Interceptor = interceptor; Txn = txn; MsgId = msgId }
+    } :> Task
+
+let private replyToAck (f: TxnAckFixture) (ack: BaseCommand) (error: ServerError option) =
+    let response = CommandAckResponse(ConsumerId = %f.Consumer.ConsumerId, RequestId = ack.Ack.RequestId)
+    error |> Option.iter (fun e -> response.Error <- e; response.Message <- "ack failed")
+    f.Broker.Reply(BaseCommand(``type`` = BaseCommand.Type.AckResponse, ackResponse = response))
+
+[<Tests>]
+let txnInterceptorTests =
+    testList "ConsumerTxnInterceptor" [
+        testTask "A transactional acknowledge tells the consumer interceptor" {
+            do! withTxnAckFixture (fun f -> task {
+                // the application acknowledges within the transaction before it commits
+                let acknowledging: Task<unit> = (f.Consumer :> IConsumer<byte[]>).AcknowledgeAsync(f.MsgId, f.Txn)
+                let! (ack: BaseCommand) = readCommandOf BaseCommand.Type.Ack f.Broker
+                // the broker accepts it, and the consumer's acknowledgement completes
+                do! replyToAck f ack None
+                do! acknowledging.WaitAsync(testTimeout)
+
+                // as without a transaction, where sendAcknowledge tells the interceptor
+                Expect.equal f.Interceptor.AckMessageIds.Count 1
+                    "The transactional acknowledgement should have told the interceptor's OnAcknowledge"
+                Expect.equal f.Interceptor.AckMessageIds.[0] f.MsgId
+                    "The interceptor should have been told about the acknowledged message"
+                Expect.equal f.Interceptor.AckCumulativeMessageIds.Count 0 "No cumulative acknowledgement was made"
+                Expect.isEmpty f.Interceptor.AckExceptions "The acknowledgement succeeded"
+            })
+        }
+
+        testTask "A transactional cumulative acknowledge tells the consumer interceptor" {
+            do! withTxnAckFixture (fun f -> task {
+                let acknowledging: Task<unit> =
+                    (f.Consumer :> IConsumer<byte[]>).AcknowledgeCumulativeAsync(f.MsgId, f.Txn)
+                let! (ack: BaseCommand) = readCommandOf BaseCommand.Type.Ack f.Broker
+                do! replyToAck f ack None
+                do! acknowledging.WaitAsync(testTimeout)
+
+                Expect.equal f.Interceptor.AckCumulativeMessageIds.Count 1
+                    "The transactional cumulative acknowledgement should have told the interceptor's OnAcknowledgeCumulative"
+                Expect.equal f.Interceptor.AckCumulativeMessageIds.[0] f.MsgId
+                    "The interceptor should have been told about the acknowledged message"
+                Expect.equal f.Interceptor.AckMessageIds.Count 0 "No individual acknowledgement was made"
+            })
+        }
+
+        testTask "A failed transactional acknowledge tells the consumer interceptor about the failure" {
+            do! withTxnAckFixture (fun f -> task {
+                let acknowledging: Task<unit> = (f.Consumer :> IConsumer<byte[]>).AcknowledgeAsync(f.MsgId, f.Txn)
+                let! (ack: BaseCommand) = readCommandOf BaseCommand.Type.Ack f.Broker
+                // the broker rejects it
+                do! replyToAck f ack (Some ServerError.UnknownError)
+                let! failure =
+                    task {
+                        try
+                            do! acknowledging.WaitAsync(testTimeout)
+                            return null
+                        with ex -> return ex
+                    }
+                Expect.isNotNull failure "The acknowledgement should have failed"
+
+                Expect.equal f.Interceptor.AckMessageIds.Count 1
+                    "The failed transactional acknowledgement should have told the interceptor's OnAcknowledge"
+                Expect.equal f.Interceptor.AckMessageIds.[0] f.MsgId
+                    "The interceptor should have been told about the acknowledged message"
+                Expect.equal f.Interceptor.AckExceptions.Count 1 "The interceptor should have been given the failure"
+                Expect.isNotNull f.Interceptor.AckExceptions.[0] "The failure should not be null"
+            })
         }
     ]
