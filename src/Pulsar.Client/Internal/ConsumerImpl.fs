@@ -451,10 +451,13 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
 
     let clearDeadLetters() = deadLettersProcessor.ClearMessages()
 
+    let failAckRequest (tcs: TaskCompletionSource<unit>) (ex: exn) =
+        stats.IncrementNumAcksFailed()
+        tcs.TrySetException(ex) |> ignore
+
     let failAckRequests (ex: exn) =
         for KeyValue(_, (_, _, tcs, _)) in ackRequests do
-            stats.IncrementNumAcksFailed()
-            tcs.TrySetException(ex) |> ignore
+            failAckRequest tcs ex
         ackRequests.Clear()
 
     // The receipt of an acknowledgement can only arrive on the connection it was sent on, so once that connection is
@@ -466,8 +469,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             |> Seq.toArray
         for KeyValue(reqId, (_, _, tcs, _)) in sentOnConnection do
             ackRequests.Remove(reqId) |> ignore
-            stats.IncrementNumAcksFailed()
-            tcs.TrySetException(ConnectException "Disconnected.") |> ignore
+            failAckRequest tcs (ConnectException "Disconnected.")
 
     let clearAckRequests() =
         failAckRequests (MessageAcknowledgeException "Consumer was closed")

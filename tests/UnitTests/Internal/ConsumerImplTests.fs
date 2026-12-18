@@ -547,6 +547,54 @@ let tests =
                 (broker :> IDisposable).Dispose()
         }
 
+        testTask "A pending transactional acknowledgement survives the close of another connection" {
+            let ackReceived = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let broker =
+                new LocalBroker(fun command _ ->
+                    if command.``type`` = BaseCommand.Type.Ack then
+                        ackReceived.TrySetResult() |> ignore)
+            broker.ReleaseCloses()
+            let connectionPool = ConnectionPool(clientConfig)
+            use otherBroker = new BrokerConnection(clientConfig)
+            try
+                let! (consumerImpl: ConsumerImpl<byte[]>) =
+                    ConsumerImpl.Init(consumerConfig, clientConfig, consumerConfig.SingleTopic, connectionPool, -1,
+                                      false, None, TimeSpan.Zero, lookupFor broker, true, Schema.BYTES(), None,
+                                      ConsumerInterceptors<byte[]>.Empty, ignore).WaitAsync(testTimeout)
+                let consumer = consumerImpl :> IConsumer<byte[]>
+                let txnOperations =
+                    { AddPublishPartitionToTxn = fun _ -> Task.FromResult()
+                      AddSubscriptionToTxn = fun _ -> Task.FromResult()
+                      Commit = fun _ -> Task.FromResult()
+                      Abort = fun _ -> Task.FromResult() }
+                let txn =
+                    Transaction(TimeSpan.FromMinutes(1.0), txnOperations,
+                                { LeastSigBits = 1UL; MostSigBits = 2UL })
+                let messageId =
+                    { LedgerId = %1L
+                      EntryId = %1L
+                      Type = Single
+                      Partition = -1
+                      TopicName = %""
+                      ChunkMessageIds = None }
+                let acking: Task<unit> = consumer.AcknowledgeAsync(messageId, txn)
+                do! ackReceived.Task.WaitAsync(testTimeout)
+
+                // The close of a connection the acknowledgement was not sent on, as one that arrives late after the
+                // consumer has reconnected, doesn't concern it. The mailbox has handled it once it answers.
+                post consumerImpl.Mb (ConsumerMessage.ConnectionClosed otherBroker.Connection)
+                let! _ = consumer.IsConnected()
+                Expect.isFalse acking.IsCompleted "The acknowledgement is still pending"
+
+                // the connection it was sent on does
+                broker.DropConnections()
+                let! _ = expectFailure<ConnectException> acking
+                do! consumer.DisposeAsync().AsTask().WaitAsync(testTimeout)
+            finally
+                connectionPool.CloseAllConnections().Wait(testTimeout) |> ignore
+                (broker :> IDisposable).Dispose()
+        }
+
         testTask "A second close doesn't wait for the one in flight" {
             use broker = new BrokerConnection(clientConfig)
             let! (consumer: ConsumerImpl<byte[]>) = startConsumer broker consumerConfig clientConfig
