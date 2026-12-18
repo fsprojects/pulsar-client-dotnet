@@ -26,15 +26,17 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
     // Ending an activity makes the one that was current where it started the current one of whoever ends it. For
     // the activity of a send that is the producer's loop, or whoever disposes the interceptor, which would go on in
     // the activity of the application that sent the message. So what is current is left as it is, unless it is the
-    // activity that ends.
+    // activity that ends: then its parent takes its place, as it does when any current activity ends. That is set
+    // here as well, as a listener that throws while the activity ends keeps the activity from doing it, and the one
+    // that has ended would stay current.
     let endActivity (activity: Activity) =
         let current = Activity.Current
+        let next = if obj.ReferenceEquals(current, activity) then activity.Parent else current
         try
             activity.Dispose()
         finally
-            if not (obj.ReferenceEquals(current, activity)) then
-                // one that has ended can't be made current again
-                Activity.Current <- if isNull current || current.IsStopped then null else current
+            // one that has ended can't be made current again
+            Activity.Current <- if isNull next || next.IsStopped then null else next
 
     let addToCache activityId activity =
         match cache.TryAdd(activityId, activity) with
