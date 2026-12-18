@@ -1923,7 +1923,13 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
                 raise exn
             backgroundTask {
                 if txn |> isNull |> not then
-                    do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    try
+                        do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    with Flatten ex ->
+                        // the acknowledgement is not sent, so no ack receipt or error will report it
+                        stats.IncrementNumAcksFailed()
+                        interceptors.OnAcknowledge(this, msgId, ex)
+                        reraize ex
 
                 let task = postAndAsyncReply mb (fun ch -> Acknowledge(msgId, Individual, Some (txn, ch)))
                 if (not task.IsFaulted) && (txn |> isNull |> not) then
@@ -1977,7 +1983,13 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             backgroundTask {
                 if txn |> isNull |> not then
                     txn.RegisterCumulativeAckConsumer(consumerId, consumerTxnOperations)
-                    do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    try
+                        do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    with Flatten ex ->
+                        // the acknowledgement is not sent, so no ack receipt or error will report it
+                        stats.IncrementNumAcksFailed()
+                        interceptors.OnAcknowledgeCumulative(this, msgId, ex)
+                        reraize ex
 
                 let task = postAndAsyncReply mb (fun ch -> Acknowledge(msgId, Cumulative, Some (txn, ch)))
                 if (not task.IsFaulted) && (txn |> isNull |> not) then
