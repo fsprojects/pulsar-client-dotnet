@@ -47,6 +47,17 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
             |> endActivity
             log.LogWarning("{0} Duplicate activity detected", prefix)
 
+    // Sets a trace on the properties of a message that is sent. False if the propagator has set none.
+    let setTrace (context: ActivityContext) (properties: Dictionary<string,string>) =
+        // A message can have a trace already, as one has whose properties are copied from a consumed
+        // message. It is removed before the propagator sets that of this send: the propagator sets a
+        // trace state only if this send has one, so that of the other trace would go out with this
+        // one, and a propagator that sets nothing would leave the other trace to be taken for this one.
+        properties.Remove activityKey |> ignore
+        properties.Remove traceStateKey |> ignore
+        Propagator.Inject(PropagationContext(context, Baggage.Current), properties, setter)
+        properties.ContainsKey activityKey
+
     interface IProducerInterceptor<'T> with
         member this.BeforeSend(producer, message) =
             let mutableDict =  Dictionary<string,string>(message.Properties.Count)
@@ -58,7 +69,19 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                 activitySource.StartActivity(producer.Topic + " send", ActivityKind.Producer)
 
             if isNull activity then
-                message  //If there are no listeners interested in this activity, the activity above will be null.
+                // The activity above is null if there are no listeners interested in it, and also for a send within
+                // an activity that the sampler of a tracer provider didn't take. The message then goes out with the
+                // trace of the current activity, if there is one, as in the example below: without a trace in it,
+                // whoever consumes the message starts one of their own for it, and samples that one by themselves.
+                // There is no activity here to end with the receipt for the message.
+                match Activity.Current with
+                | null ->
+                    message
+                | current ->
+                    if setTrace current.Context mutableDict then
+                        message.WithProperties(mutableDict)
+                    else
+                        message // no trace was set, so the message goes out as it is
             else
                 activity
                     .SetTag("messaging.system", "pulsar")
@@ -73,15 +96,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                 // not recorded (IsAllDataRequested is false, the same as Span.IsRecording) is of a trace that the
                 // sampler didn't take, which whoever consumes the message learns only from the message: without a
                 // trace in it, they start one of their own for it, and sample that one by themselves.
-                let contextToInject = activity.Context
-                // A message can have a trace already, as one has whose properties are copied from a consumed
-                // message. It is removed before the propagator sets that of this send: the propagator sets a
-                // trace state only if this send has one, so that of the other trace would go out with this
-                // one, and a propagator that sets nothing would leave the other trace to be taken for this one.
-                mutableDict.Remove activityKey |> ignore
-                mutableDict.Remove traceStateKey |> ignore
-                Propagator.Inject(PropagationContext(contextToInject, Baggage.Current), mutableDict, setter)
-                if not (mutableDict.ContainsKey activityKey) then
+                if not (setTrace activity.Context mutableDict) then
                     log.LogWarning("activityKey {0} is missing in dictionary. Check if OTEL propagators are configured correctly.", activityKey)
                     // nothing in the message tells its receipt which activity to end, so the activity ends here
                     activity.SetTag("messaging.acknowledge_type", "NotPropagated")
@@ -129,6 +144,8 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                             .SetTag("exception.stacktrace", exn.StackTrace)
                         |> endActivity
                 | _ ->
-                    log.LogWarning("{0} Can't find start of activity for msgId={1}", prefix, messageId)
+                    // Not a warning, as the consumer interceptor has it: a message whose send got no activity
+                    // carries the trace of the activity that was current, which is not one of this interceptor.
+                    log.LogDebug("{0} Can't find start of activity for msgId={1}", prefix, messageId)
             | _ ->
                 log.LogDebug("{0} activity id is missing for msgId={1}", prefix, messageId)
