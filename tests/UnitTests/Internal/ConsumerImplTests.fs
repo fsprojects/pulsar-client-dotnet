@@ -130,6 +130,14 @@ let tests =
             return ()
         }
 
+        testTask "A consumer gives the subscription it was created with" {
+            use broker = new BrokerConnection(clientConfig)
+            let! (consumer: ConsumerImpl<byte[]>) = startConsumer broker consumerConfig clientConfig
+            // as in the Java client's getSubscription
+            Expect.equal (consumer :> IConsumer<byte[]>).Subscription "test-subscription" "Expected the configured subscription"
+            do! closeConsumer broker consumer
+        }
+
         testTask "Consumer fails retained requests queued behind close after recovery" {
             use broker = new BrokerConnection(clientConfig)
             let! (starting: Task<ConsumerImpl<byte[]>>) = broker.CreateConsumer(consumerConfig)

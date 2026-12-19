@@ -2021,6 +2021,8 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
 
         member this.Topic = %topicName.CompleteTopicName
 
+        member this.Subscription = %consumerConfig.SubscriptionName
+
         member this.Name = consumerName
 
         member this.GetStats() =

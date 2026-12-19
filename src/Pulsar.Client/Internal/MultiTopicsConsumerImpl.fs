@@ -1359,6 +1359,8 @@ type internal MultiTopicsConsumerImpl<'T> (consumerConfig: ConsumerConfiguration
 
         member this.Topic = dummyTopicName
 
+        member this.Subscription = %consumerConfig.SubscriptionName
+
         member this.Name = consumerName
 
         member this.GetStats() =

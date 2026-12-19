@@ -65,6 +65,8 @@ type IConsumer<'T> =
     abstract member ConsumerId: ConsumerId
     /// Get a topic for the consumer
     abstract member Topic: string
+    /// Get a subscription for the consumer
+    abstract member Subscription: string
     /// Get the consumer name
     abstract member Name: string
     /// Get statistics for the consumer.
