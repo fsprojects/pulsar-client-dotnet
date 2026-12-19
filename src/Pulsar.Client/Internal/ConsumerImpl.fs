@@ -82,7 +82,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
     let waiters = LinkedList<Waiter<'T>>()
     let batchWaiters = LinkedList<BatchWaiter<'T>>()
     let subscribeTsc = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-    let ackRequests = Dictionary<RequestId, MessageId * TxnId * TaskCompletionSource<unit>>()
+    let ackRequests = Dictionary<RequestId, MessageId * TxnId * TaskCompletionSource<unit> * ClientCnx>()
     let prefix = $"consumer({consumerId}, {consumerName}, {partitionIndex})"
     let createConsumerStartTime = Stopwatch.GetTimestamp()
     let mutable hasReachedEndOfTopic = false
@@ -390,7 +390,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
                 | _ ->
                     Commands.newAck consumerId messageId.LedgerId messageId.EntryId ackType properties null
                             None (Some txnId) (Some requestId) None
-            ackRequests.Add(requestId, (messageId, txnId, tcs))
+            ackRequests.Add(requestId, (messageId, txnId, tcs, clientCnx))
             match ackType with
             | Individual -> unAckedMessageTracker.Remove(messageId)
             | AckType.Cumulative -> unAckedMessageTracker.RemoveMessagesTill(messageId) |> ignore
@@ -451,11 +451,25 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
 
     let clearDeadLetters() = deadLettersProcessor.ClearMessages()
 
+    let failAckRequest (tcs: TaskCompletionSource<unit>) (ex: exn) =
+        stats.IncrementNumAcksFailed()
+        tcs.TrySetException(ex) |> ignore
+
     let failAckRequests (ex: exn) =
-        for KeyValue(_, (_, _, tcs)) in ackRequests do
-            stats.IncrementNumAcksFailed()
-            tcs.TrySetException(ex) |> ignore
+        for KeyValue(_, (_, _, tcs, _)) in ackRequests do
+            failAckRequest tcs ex
         ackRequests.Clear()
+
+    // The receipt of an acknowledgement can only arrive on the connection it was sent on, so once that connection is
+    // closed nothing completes the request any more.
+    let failAckRequestsOf (clientCnx: ClientCnx) =
+        let sentOnConnection =
+            ackRequests
+            |> Seq.filter (fun (KeyValue(_, (_, _, _, cnx))) -> cnx = clientCnx)
+            |> Seq.toArray
+        for KeyValue(reqId, (_, _, tcs, _)) in sentOnConnection do
+            ackRequests.Remove(reqId) |> ignore
+            failAckRequest tcs (ConnectException "Disconnected.")
 
     let clearAckRequests() =
         failAckRequests (MessageAcknowledgeException "Consumer was closed")
@@ -1329,7 +1343,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             | ConsumerMessage.AckReceipt reqId ->
 
                 match ackRequests.TryGetValue(reqId) with
-                | true, (msgId, txnId, tcs) ->
+                | true, (msgId, txnId, tcs, _) ->
                     ackRequests.Remove(reqId) |> ignore
                     tcs.SetResult()
                     Log.Logger.LogDebug("{0} MessageId : {1} has ack receipt by TxnId : {2}", prefix, msgId, txnId)
@@ -1339,7 +1353,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             | ConsumerMessage.AckError (reqId, ex) ->
 
                 match ackRequests.TryGetValue(reqId) with
-                | true, (msgId, txnId, tcs) ->
+                | true, (msgId, txnId, tcs, _) ->
                     ackRequests.Remove(reqId) |> ignore
                     stats.IncrementNumAcksFailed()
                     tcs.SetException(ex)
@@ -1571,6 +1585,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             | ConsumerMessage.ConnectionClosed clientCnx ->
 
                 Log.Logger.LogDebug("{0} ConnectionClosed", prefix)
+                failAckRequestsOf clientCnx
                 connectionHandler.ConnectionClosed clientCnx
 
             | ConsumerMessage.ConnectionFailed ex ->
