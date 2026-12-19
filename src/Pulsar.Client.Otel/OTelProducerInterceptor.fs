@@ -10,6 +10,10 @@ open Pulsar.Client.Api
 open OpenTelemetry.Context.Propagation
 
 //https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/src/OpenTelemetry.Api/README.md#instrumenting-a-libraryapplication-with-net-activity-api
+// The names of the activity and of its tags are those of the OpenTelemetry semantic conventions for messaging:
+// https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/
+// An activity that no receipt ended says why in `messaging.pulsar.acknowledgment.type`. The conventions have no name
+// for that: it is the name under which the Java client says how a consumed message was acknowledged.
 type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
     let Propagator = Propagators.DefaultTextMapPropagator
     static let prefix = "OtelProducerInterceptor:"
@@ -43,7 +47,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
         | true ->
             ()
         | _ ->
-            activity.SetTag("messaging.acknowledge_type", "Duplicate")
+            activity.SetTag("messaging.pulsar.acknowledgment.type", "duplicate")
             |> endActivity
             log.LogWarning("{0} Duplicate activity detected", prefix)
 
@@ -77,7 +81,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
 
 
             let activity =
-                activitySource.StartActivity(producer.Topic + " send", ActivityKind.Producer)
+                activitySource.StartActivity("send " + producer.Topic, ActivityKind.Producer)
 
             if isNull activity then
                 // The activity above is null if there are no listeners interested in it, and also for a send within
@@ -95,13 +99,11 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                         message // no trace was set, so the message goes out as it is
             else
                 activity
-                    .SetTag("messaging.system", "pulsar")
-                    .SetTag("messaging.destination_kind", "topic")
-                    .SetTag("messaging.destination", producer.Topic)
-                    .SetTag("messaging.operation", "send")
-                    .SetTag("messaging.producer_id",$"{producer.Name} - {producer.ProducerId}")
+                    .SetTag("messaging.system.name", "pulsar")
+                    .SetTag("messaging.destination.name", producer.Topic)
+                    .SetTag("messaging.operation.name", "send")
+                    .SetTag("messaging.client.id", $"{producer.Name} - {producer.ProducerId}")
                     |> ignore
-                //https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/semantic_conventions/messaging.md
                 //https://github.com/open-telemetry/opentelemetry-dotnet/blob/a25741030f05c60c85be102ce7c33f3899290d49/examples/MicroserviceExample/Utils/Messaging/MessageSender.cs#L102
                 // The trace of the send goes into the message whether the activity is recorded or not. One that is
                 // not recorded (IsAllDataRequested is false, the same as Span.IsRecording) is of a trace that the
@@ -110,7 +112,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                 if not (setTrace activity.Context mutableDict) then
                     log.LogWarning("activityKey {0} is missing in dictionary. Check if OTEL propagators are configured correctly.", activityKey)
                     // nothing in the message tells its receipt which activity to end, so the activity ends here
-                    activity.SetTag("messaging.acknowledge_type", "NotPropagated")
+                    activity.SetTag("messaging.pulsar.acknowledgment.type", "not_propagated")
                     |> endActivity
                     message // OTEL listeners are not configured correctly, so return message as is
                 else
@@ -124,7 +126,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
             try
                 for KeyValue(_, activity) in cache do
                     try
-                        activity.SetTag("messaging.acknowledge_type", "InterceptorStopped")
+                        activity.SetTag("messaging.pulsar.acknowledgment.type", "interceptor_stopped")
                         |> endActivity
                     with ex ->
                         log.LogError(ex, "{0} failed to end an open activity", prefix)
@@ -140,20 +142,22 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
             | true, activityId ->
                 match cache.TryRemove(activityId) with
                 | true, activity ->
+                    // a failed send has no message id
+                    if not (isNull (box messageId)) then
+                        activity.SetTag("messaging.message.id", string messageId) |> ignore
                     match exn with
                     | null ->
-                         activity
-                            .SetTag("messaging.acknowledge_type", "Success")
-                            .SetTag("messaging.message_id", messageId)
-                         |> endActivity
+                        // the status of an activity that ended without an error is left unset
+                        endActivity activity
                     |  _ ->
-                        //https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/semantic_conventions/exceptions.md
+                        //https://opentelemetry.io/docs/specs/semconv/general/recording-errors/
                         activity
-                            .SetTag("messaging.acknowledge_type", "Error")
-                            .SetTag("exception.type", exn.GetType().FullName)
-                            .SetTag("exception.message", exn.Message)
-                            .SetTag("exception.stacktrace", exn.StackTrace)
-                        |> endActivity
+                            .SetStatus(ActivityStatusCode.Error, exn.Message)
+                            .SetTag("error.type", exn.GetType().FullName)
+                            |> ignore
+                        if activity.IsAllDataRequested then
+                            activity.AddException exn |> ignore
+                        endActivity activity
                 | _ ->
                     // Not a warning, as the consumer interceptor has it: a message whose send got no activity
                     // carries the trace of the activity that was current, which is not one of this interceptor.

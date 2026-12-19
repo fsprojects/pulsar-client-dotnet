@@ -20,6 +20,11 @@ type InterceptorCommand =
     | NegativeAck of MessageId * AckResult
     | Stop
 
+// The names of the activity and of its tags are those of the OpenTelemetry semantic conventions for messaging:
+// https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/
+// How a message was acknowledged is in `messaging.pulsar.acknowledgment.type`. The conventions have no name for
+// that: the name and its values are those of the Java client. `duplicate` and `interceptor_stopped` are values that
+// only this client has, for an activity that no acknowledgment ended.
 type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
     let cache =  Dictionary<MessageId, Activity>()
     let activitySource = new ActivitySource(sourceName)
@@ -28,7 +33,7 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
 
     let stopActivitySuccessfully (activity: Activity) ackType =
         activity
-            .SetTag("messaging.acknowledge_type", ackType)
+            .SetTag("messaging.pulsar.acknowledgment.type", ackType)
             .Dispose()
 
     let endActivity messageId (ackResult: AckResult) =
@@ -41,12 +46,14 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
                 | Ok ackType ->
                      stopActivitySuccessfully activity ackType
                 | Error exn ->
+                    //https://opentelemetry.io/docs/specs/semconv/general/recording-errors/
                     activity
-                        .SetTag("messaging.acknowledge_type", "Error")
-                        .SetTag("exception.type", exn.GetType().FullName)
-                        .SetTag("exception.message", exn.Message)
-                        .SetTag("exception.stacktrace", exn.StackTrace)
-                        .Dispose()
+                        .SetStatus(ActivityStatusCode.Error, exn.Message)
+                        .SetTag("error.type", exn.GetType().FullName)
+                        |> ignore
+                    if activity.IsAllDataRequested then
+                        activity.AddException exn |> ignore
+                    activity.Dispose()
             finally
                 cache.Remove messageId |> ignore
         | _ ->
@@ -76,7 +83,7 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
             for KeyValue(_, activity) in cache do
                 try
                     activity
-                        .SetTag("messaging.acknowledge_type", "InterceptorStopped")
+                        .SetTag("messaging.pulsar.acknowledgment.type", "interceptor_stopped")
                         .Dispose()
                 with ex ->
                     log.LogError(ex, "{0} failed to end an open activity", prefix)
@@ -103,7 +110,7 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
                     match cache.TryGetValue msgId with
                     | true, _ ->
                         activity
-                            .SetTag("messaging.acknowledge_type", "Duplicate")
+                            .SetTag("messaging.pulsar.acknowledgment.type", "duplicate")
                             .Dispose()
                     | _ ->
                         cache.Add(msgId, activity)
@@ -174,7 +181,7 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
 
             // https://github.com/open-telemetry/opentelemetry-dotnet/blob/main/examples/MicroserviceExample/Utils/Messaging/MessageReceiver.cs#L68
             let activity =
-                activitySource.StartActivity(consumer.Topic + " receive",
+                activitySource.StartActivity("process " + consumer.Topic,
                                              ActivityKind.Consumer,
                                              parentContext.ActivityContext)
             if activity |> isNull |> not then
@@ -184,12 +191,11 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
                 // consumer runs.
                 Activity.Current <- ambient
                 activity
-                    .SetTag("messaging.system", "pulsar")
-                    .SetTag("messaging.destination_kind", "topic")
-                    .SetTag("messaging.destination", consumer.Topic)
-                    .SetTag("messaging.consumer_id", $"{consumer.Name} - {consumer.ConsumerId}")
-                    .SetTag("messaging.message_id", message.MessageId)
-                    .SetTag("messaging.operation", "receive")
+                    .SetTag("messaging.system.name", "pulsar")
+                    .SetTag("messaging.destination.name", consumer.Topic)
+                    .SetTag("messaging.operation.name", "process")
+                    .SetTag("messaging.client.id", $"{consumer.Name} - {consumer.ConsumerId}")
+                    .SetTag("messaging.message.id", string message.MessageId)
                     |> ignore
                 if activity.IsAllDataRequested then
                     parentContext.Baggage.GetBaggage()
@@ -207,13 +213,13 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
             postMb InterceptorCommand.Stop
 
         member this.OnAckTimeoutSend(_, messageId) =
-            postMb (InterceptorCommand.Timeout(messageId, nameof InterceptorCommand.Timeout |> Ok))
+            postMb (InterceptorCommand.Timeout(messageId, Ok "ack_timeout"))
 
         member this.OnAcknowledge(_, messageId, exn) =
             let ackResult =
                 match exn with
                 | null ->
-                    nameof InterceptorCommand.Ack |> Ok
+                    Ok "acknowledge"
                 | _ ->
                     exn |> Error
             postMb (InterceptorCommand.Ack(messageId, ackResult))
@@ -222,11 +228,11 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
             let ackResult =
                 match exn with
                 | null ->
-                    nameof InterceptorCommand.CumulativeAck |> Ok
+                    Ok "cumulative_acknowledge"
                 | _ ->
                     exn |> Error
             postMb (InterceptorCommand.CumulativeAck(messageId, ackResult))
 
         member this.OnNegativeAcksSend(_, messageId) =
-            postMb (InterceptorCommand.NegativeAck(messageId, nameof InterceptorCommand.NegativeAck |> Ok))
+            postMb (InterceptorCommand.NegativeAck(messageId, Ok "negative_acknowledge"))
 
