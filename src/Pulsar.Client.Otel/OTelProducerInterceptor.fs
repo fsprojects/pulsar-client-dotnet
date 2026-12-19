@@ -58,6 +58,17 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
         Propagator.Inject(PropagationContext(context, Baggage.Current), properties, setter)
         properties.ContainsKey activityKey
 
+    // A message whose send gets no activity goes out with the trace of the current one. That can be the activity of
+    // another send of this interceptor, which stays current for the interceptors that come after this one, and so
+    // for a message that one of them sends. The receipt for a message finds the activity of its send by the
+    // `traceparent` of that activity, so the receipt for a second message that had it would end the activity of the
+    // first. Such a message gets the trace of the activity that the other send started in, if there is one.
+    let rec notOfSend (activity: Activity) =
+        if isNull activity || not (obj.ReferenceEquals(activity.Source, activitySource)) then
+            activity
+        else
+            notOfSend activity.Parent
+
     interface IProducerInterceptor<'T> with
         member this.BeforeSend(producer, message) =
             let mutableDict =  Dictionary<string,string>(message.Properties.Count)
@@ -74,7 +85,7 @@ type OTelProducerInterceptor<'T>(sourceName: string, log: ILogger) =
                 // trace of the current activity, if there is one, as in the example below: without a trace in it,
                 // whoever consumes the message starts one of their own for it, and samples that one by themselves.
                 // There is no activity here to end with the receipt for the message.
-                match Activity.Current with
+                match notOfSend Activity.Current with
                 | null ->
                     message
                 | current ->
