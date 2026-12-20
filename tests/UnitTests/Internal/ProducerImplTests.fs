@@ -121,15 +121,16 @@ type internal BrokerConnection(clientConfig: PulsarClientConfiguration) =
         }
 
     // only starts creating the consumer, so the test answers its subscription; the consumer can be given timeouts
-    // that differ from those of the connection
-    member this.CreateConsumer(config: ConsumerConfiguration<byte[]>, ?consumerClientConfig: PulsarClientConfiguration)
+    // that differ from those of the connection, and its own interceptors
+    member this.CreateConsumer(config: ConsumerConfiguration<byte[]>, ?consumerClientConfig: PulsarClientConfiguration,
+                               ?interceptors: ConsumerInterceptors<byte[]>)
                                : Task<Task<ConsumerImpl<byte[]>>> =
         task {
             do! this.Connect()
             return ConsumerImpl.Init(config, defaultArg consumerClientConfig clientConfig, config.SingleTopic,
                                      (fun _ -> Task.FromResult connection),
                                      -1, false, None, TimeSpan.Zero, lookup, true, Schema.BYTES(), None,
-                                     ConsumerInterceptors<byte[]>.Empty, ignore)
+                                     defaultArg interceptors (ConsumerInterceptors<byte[]>.Empty), ignore)
         }
 
     member this.StartProducer(config, interceptors, cleanup) =

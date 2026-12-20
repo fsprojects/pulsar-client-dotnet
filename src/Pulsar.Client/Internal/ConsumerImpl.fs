@@ -82,7 +82,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
     let waiters = LinkedList<Waiter<'T>>()
     let batchWaiters = LinkedList<BatchWaiter<'T>>()
     let subscribeTsc = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-    let ackRequests = Dictionary<RequestId, MessageId * TxnId * TaskCompletionSource<unit>>()
+    let ackRequests = Dictionary<RequestId, MessageId * AckType * TxnId * TaskCompletionSource<unit>>()
     let prefix = $"consumer({consumerId}, {consumerName}, {partitionIndex})"
     let createConsumerStartTime = Stopwatch.GetTimestamp()
     let mutable hasReachedEndOfTopic = false
@@ -353,6 +353,11 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
                     prefix, ackType, outstandingAcks, batchSize)
             false
 
+    let notifyInterceptorsOfTxnAck ackType (messageId: MessageId) (ex: exn) =
+        match ackType with
+        | Individual -> interceptors.OnAcknowledge(this, messageId, ex)
+        | AckType.Cumulative -> interceptors.OnAcknowledgeCumulative(this, messageId, ex)
+
     let doTransactionAcknowledgeForResponse ackType properties txnId tcs (messageId: MessageId) =
         match connectionHandler.ConnectionState with
         | Ready clientCnx ->
@@ -390,7 +395,7 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
                 | _ ->
                     Commands.newAck consumerId messageId.LedgerId messageId.EntryId ackType properties null
                             None (Some txnId) (Some requestId) None
-            ackRequests.Add(requestId, (messageId, txnId, tcs))
+            ackRequests.Add(requestId, (messageId, ackType, txnId, tcs))
             match ackType with
             | Individual -> unAckedMessageTracker.Remove(messageId)
             | AckType.Cumulative -> unAckedMessageTracker.RemoveMessagesTill(messageId) |> ignore
@@ -398,7 +403,9 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
         | _ ->
             Log.Logger.LogWarning("{0} not ready, can't do transactionAcknowledge. State: {1}",
                                   prefix, connectionHandler.ConnectionState)
-            tcs.SetException(NotConnectedException("TransactionAcknowledge failed"))
+            let ex = NotConnectedException("TransactionAcknowledge failed")
+            notifyInterceptorsOfTxnAck ackType messageId ex
+            tcs.SetException(ex)
 
     let trySendAcknowledge ackType properties (txnOption: (Transaction * TaskCompletionSource<unit>) option) (messageId: MessageId) =
         match txnOption with
@@ -452,8 +459,9 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
     let clearDeadLetters() = deadLettersProcessor.ClearMessages()
 
     let failAckRequests (ex: exn) =
-        for KeyValue(_, (_, _, tcs)) in ackRequests do
+        for KeyValue(_, (messageId, ackType, _, tcs)) in ackRequests do
             stats.IncrementNumAcksFailed()
+            notifyInterceptorsOfTxnAck ackType messageId ex
             tcs.TrySetException(ex) |> ignore
         ackRequests.Clear()
 
@@ -1329,8 +1337,9 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             | ConsumerMessage.AckReceipt reqId ->
 
                 match ackRequests.TryGetValue(reqId) with
-                | true, (msgId, txnId, tcs) ->
+                | true, (msgId, ackType, txnId, tcs) ->
                     ackRequests.Remove(reqId) |> ignore
+                    notifyInterceptorsOfTxnAck ackType msgId null
                     tcs.SetResult()
                     Log.Logger.LogDebug("{0} MessageId : {1} has ack receipt by TxnId : {2}", prefix, msgId, txnId)
                 | _ ->
@@ -1339,9 +1348,10 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             | ConsumerMessage.AckError (reqId, ex) ->
 
                 match ackRequests.TryGetValue(reqId) with
-                | true, (msgId, txnId, tcs) ->
+                | true, (msgId, ackType, txnId, tcs) ->
                     ackRequests.Remove(reqId) |> ignore
                     stats.IncrementNumAcksFailed()
+                    notifyInterceptorsOfTxnAck ackType msgId ex
                     tcs.SetException(ex)
                     Log.Logger.LogWarning("{0} MessageId : {1} has ack error by TxnId : {2}", prefix, msgId, txnId)
                 | _ ->
@@ -1913,7 +1923,13 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
                 raise exn
             backgroundTask {
                 if txn |> isNull |> not then
-                    do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    try
+                        do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    with Flatten ex ->
+                        // the acknowledgement is not sent, so no ack receipt or error will report it
+                        stats.IncrementNumAcksFailed()
+                        interceptors.OnAcknowledge(this, msgId, ex)
+                        reraize ex
 
                 let task = postAndAsyncReply mb (fun ch -> Acknowledge(msgId, Individual, Some (txn, ch)))
                 if (not task.IsFaulted) && (txn |> isNull |> not) then
@@ -1967,7 +1983,13 @@ type internal ConsumerImpl<'T> (consumerConfig: ConsumerConfiguration<'T>, clien
             backgroundTask {
                 if txn |> isNull |> not then
                     txn.RegisterCumulativeAckConsumer(consumerId, consumerTxnOperations)
-                    do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    try
+                        do! txn.RegisterAckedTopic(topicName.CompleteTopicName, consumerConfig.SubscriptionName)
+                    with Flatten ex ->
+                        // the acknowledgement is not sent, so no ack receipt or error will report it
+                        stats.IncrementNumAcksFailed()
+                        interceptors.OnAcknowledgeCumulative(this, msgId, ex)
+                        reraize ex
 
                 let task = postAndAsyncReply mb (fun ch -> Acknowledge(msgId, Cumulative, Some (txn, ch)))
                 if (not task.IsFaulted) && (txn |> isNull |> not) then
