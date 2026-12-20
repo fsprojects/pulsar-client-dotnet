@@ -3,6 +3,7 @@ module Pulsar.Client.UnitTests.Internal.ConsumerImplTests
 open System
 open System.IO
 open System.IO.Pipelines
+open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 open Expecto
 open FSharp.UMX
@@ -599,6 +600,17 @@ type private TxnAckFixture =
       Txn: Transaction
       MsgId: MessageId }
 
+// Closes the consumer in whatever state a test leaves it. Connected, it asks the broker, which answers. Disconnected or
+// closed already, it closes without the broker.
+let private closeFixtureConsumer (broker: BrokerConnection) (consumer: ConsumerImpl<byte[]>) =
+    task {
+        let! (connected: bool) = (consumer :> IConsumer<byte[]>).IsConnected()
+        if connected then
+            do! closeConsumer broker consumer
+        else
+            do! (consumer :> IConsumer<byte[]>).DisposeAsync().AsTask().WaitAsync(testTimeout)
+    }
+
 let private withTxnAckFixtureOn (consumerClientConfig: PulsarClientConfiguration) (body: TxnAckFixture -> Task) =
     task {
         use broker = new BrokerConnection(clientConfig)
@@ -619,7 +631,26 @@ let private withTxnAckFixtureOn (consumerClientConfig: PulsarClientConfiguration
               Abort = fun _ -> Task.FromResult() }
         let txn = Transaction(TimeSpan.FromMinutes(1.0), txnOperations, { MostSigBits = 1UL; LeastSigBits = 2UL })
         let msgId = { LedgerId = %1L; EntryId = %1L; Type = Single; Partition = -1; TopicName = %""; ChunkMessageIds = None }
-        do! body { Broker = broker; Consumer = consumer; Interceptor = interceptor; Txn = txn; MsgId = msgId }
+        let! (failure: ExceptionDispatchInfo) =
+            task {
+                try
+                    do! body { Broker = broker; Consumer = consumer; Interceptor = interceptor; Txn = txn; MsgId = msgId }
+                    return null
+                with ex ->
+                    return ExceptionDispatchInfo.Capture ex
+            }
+
+        // The consumer is closed before the broker's connection is disposed. Left open, its timers would keep
+        // running, and it would keep trying to subscribe again on the disposed connection while other tests run.
+        if isNull failure then
+            do! closeFixtureConsumer broker consumer
+        else
+            // what failed the test is what gets reported, not a close that fails after it
+            try
+                do! closeFixtureConsumer broker consumer
+            with _ ->
+                ()
+            failure.Throw()
     } :> Task
 
 let private withTxnAckFixture (body: TxnAckFixture -> Task) = withTxnAckFixtureOn clientConfig body
@@ -719,11 +750,11 @@ let txnInterceptorTests =
                     MaxBackoffInterval = TimeSpan.FromMinutes(5.0) }
             do! withTxnAckFixtureOn consumerClientConfig (fun f -> task {
                 f.Broker.Disconnect()
-                let mutable connected = true
-                while connected do
-                    let! (isConnected: bool) = (f.Consumer :> IConsumer<byte[]>).IsConnected()
-                    connected <- isConnected
-                    if connected then do! Task.Delay(10)
+                let deadline = DateTime.UtcNow + testTimeout
+                while (f.Consumer :> IConsumer<byte[]>).IsConnected().Result && DateTime.UtcNow < deadline do
+                    do! Task.Delay(10)
+                Expect.isFalse ((f.Consumer :> IConsumer<byte[]>).IsConnected().Result)
+                    "The consumer should have noticed that its connection is closed"
 
                 let acknowledging: Task<unit> = (f.Consumer :> IConsumer<byte[]>).AcknowledgeAsync(f.MsgId, f.Txn)
                 let! _ = expectFailure<NotConnectedException> acknowledging
