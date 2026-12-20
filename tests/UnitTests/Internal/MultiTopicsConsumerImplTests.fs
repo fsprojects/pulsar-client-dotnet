@@ -38,6 +38,25 @@ let private createConsumer (broker: LocalBroker) (clientConfig: PulsarClientConf
 [<Tests>]
 let tests =
     testList "MultiTopicsConsumerImpl" [
+        testTask "A consumer and its children give the subscription it was created with" {
+            let broker = new LocalBroker()
+            broker.ReleaseCloses()
+            let connectionPool = ConnectionPool(clientConfig)
+            try
+                let! (multiConsumer: MultiTopicsConsumerImpl<byte[]>) = createConsumer broker clientConfig connectionPool
+                let consumer = multiConsumer :> IConsumer<byte[]>
+
+                // as in the Java client's getSubscription
+                Expect.equal consumer.Subscription "test-subscription" "Expected the configured subscription"
+                Expect.equal multiConsumer.Consumers.Length topics.Length "Expected a child for each topic"
+                for child in multiConsumer.Consumers do
+                    Expect.equal child.Subscription "test-subscription" "Expected the parent's subscription"
+                do! consumer.DisposeAsync().AsTask().WaitAsync(testTimeout)
+            finally
+                connectionPool.CloseAllConnections().Wait(testTimeout) |> ignore
+                (broker :> IDisposable).Dispose()
+        }
+
         testTask "Closing fails the pending receives without waiting for the child consumers to close" {
             let broker = new LocalBroker()
             let connectionPool = ConnectionPool(clientConfig)
