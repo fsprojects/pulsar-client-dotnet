@@ -193,6 +193,7 @@ type OTelConsumerInterceptor<'T>(sourceName: string, log: ILogger) =
                 activity
                     .SetTag("messaging.system.name", "pulsar")
                     .SetTag("messaging.destination.name", consumer.Topic)
+                    .SetTag("messaging.destination.subscription.name", consumer.Subscription)
                     .SetTag("messaging.operation.name", "process")
                     .SetTag("messaging.client.id", $"{consumer.Name} - {consumer.ConsumerId}")
                     .SetTag("messaging.message.id", string message.MessageId)

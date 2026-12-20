@@ -10,7 +10,7 @@
     <Company>F# community</Company>
     <Description>OpenTelemetry plugin for Pulsar.Client</Description>
     <RepositoryUrl>https://github.com/fsprojects/pulsar-client-dotnet</RepositoryUrl>
-    <PackageReleaseNotes>Breaking: the names of activities and tags follow the OpenTelemetry semantic conventions for messaging. Activities are no longer left open</PackageReleaseNotes>
+    <PackageReleaseNotes>Breaking: the names of activities and tags follow the OpenTelemetry semantic conventions for messaging. Activities are no longer left open. Consumer activities carry messaging.destination.subscription.name</PackageReleaseNotes>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/fsprojects/pulsar-client-dotnet</PackageProjectUrl>
     <RepositoryType>git</RepositoryType>
@@ -31,7 +31,7 @@
     <Compile Include="OtelConsumerInterceptor.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Pulsar.Client" Version="3.16.0" />
+    <PackageReference Include="Pulsar.Client" Version="3.22.0" />
     <PackageReference Include="OpenTelemetry.Api" Version="1.15.3" />
     <PackageReference Include="AvroSchemaGenerator" Version="2.9.2" />
     <!--Microsoft-->
