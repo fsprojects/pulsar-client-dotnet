@@ -510,6 +510,104 @@ let tests =
                 (broker :> IDisposable).Dispose()
         }
 
+        testTask "A pending transactional acknowledgement is failed when the connection is lost" {
+            // The broker never answers the acknowledgement, as one in flight when the broker goes away.
+            let ackReceived = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let broker =
+                new LocalBroker(fun command _ ->
+                    if command.``type`` = BaseCommand.Type.Ack then
+                        ackReceived.TrySetResult() |> ignore)
+            broker.ReleaseCloses()
+            let connectionPool = ConnectionPool(clientConfig)
+            try
+                let! (consumerImpl: ConsumerImpl<byte[]>) =
+                    ConsumerImpl.Init(consumerConfig, clientConfig, consumerConfig.SingleTopic, connectionPool, -1,
+                                      false, None, TimeSpan.Zero, lookupFor broker, true, Schema.BYTES(), None,
+                                      ConsumerInterceptors<byte[]>.Empty, ignore).WaitAsync(testTimeout)
+                let consumer = consumerImpl :> IConsumer<byte[]>
+                let txnOperations =
+                    { AddPublishPartitionToTxn = fun _ -> Task.FromResult()
+                      AddSubscriptionToTxn = fun _ -> Task.FromResult()
+                      Commit = fun _ -> Task.FromResult()
+                      Abort = fun _ -> Task.FromResult() }
+                let txn =
+                    Transaction(TimeSpan.FromMinutes(1.0), txnOperations,
+                                { LeastSigBits = 1UL; MostSigBits = 2UL })
+                let messageId =
+                    { LedgerId = %1L
+                      EntryId = %1L
+                      Type = Single
+                      Partition = -1
+                      TopicName = %""
+                      ChunkMessageIds = None }
+                let acking: Task<unit> = consumer.AcknowledgeAsync(messageId, txn)
+                // The broker has the acknowledgement, so the consumer waits for its receipt.
+                do! ackReceived.Task.WaitAsync(testTimeout)
+
+                // The broker goes away before it answers.
+                broker.DropConnections()
+
+                // The receipt can only arrive on the connection that is gone, so the consumer must fail the ack
+                // instead of leaving the application and the transaction waiting for it.
+                let! _ = expectFailure<ConnectException> acking
+
+                // it counts as a failed acknowledgement, in the interval that the statistics close next
+                post consumerImpl.Mb (ConsumerMessage.Tick ConsumerTickType.StatTick)
+                let! (stats: ConsumerStats) = consumer.GetStats().WaitAsync(testTimeout)
+                Expect.equal stats.NumAcksFailed 1L "The failed acknowledgement is counted"
+                do! consumer.DisposeAsync().AsTask().WaitAsync(testTimeout)
+            finally
+                connectionPool.CloseAllConnections().Wait(testTimeout) |> ignore
+                (broker :> IDisposable).Dispose()
+        }
+
+        testTask "A pending transactional acknowledgement survives the close of another connection" {
+            // the broker never answers the acknowledgement, and the test gets the request it would answer
+            let ackReceived = TaskCompletionSource<uint64>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let broker =
+                new LocalBroker(fun command _ ->
+                    if command.``type`` = BaseCommand.Type.Ack then
+                        ackReceived.TrySetResult(command.Ack.RequestId) |> ignore)
+            broker.ReleaseCloses()
+            let connectionPool = ConnectionPool(clientConfig)
+            use otherBroker = new BrokerConnection(clientConfig)
+            try
+                let! (consumerImpl: ConsumerImpl<byte[]>) =
+                    ConsumerImpl.Init(consumerConfig, clientConfig, consumerConfig.SingleTopic, connectionPool, -1,
+                                      false, None, TimeSpan.Zero, lookupFor broker, true, Schema.BYTES(), None,
+                                      ConsumerInterceptors<byte[]>.Empty, ignore).WaitAsync(testTimeout)
+                let consumer = consumerImpl :> IConsumer<byte[]>
+                let txnOperations =
+                    { AddPublishPartitionToTxn = fun _ -> Task.FromResult()
+                      AddSubscriptionToTxn = fun _ -> Task.FromResult()
+                      Commit = fun _ -> Task.FromResult()
+                      Abort = fun _ -> Task.FromResult() }
+                let txn =
+                    Transaction(TimeSpan.FromMinutes(1.0), txnOperations,
+                                { LeastSigBits = 1UL; MostSigBits = 2UL })
+                let messageId =
+                    { LedgerId = %1L
+                      EntryId = %1L
+                      Type = Single
+                      Partition = -1
+                      TopicName = %""
+                      ChunkMessageIds = None }
+                let acking: Task<unit> = consumer.AcknowledgeAsync(messageId, txn)
+                let! (ackRequestId: uint64) = ackReceived.Task.WaitAsync(testTimeout)
+
+                // The close of a connection the acknowledgement was not sent on, as one that arrives late after the
+                // consumer has reconnected, doesn't concern it. The mailbox gets the receipt right after that close,
+                // and a receipt only completes a request that is still pending: had the close failed it, the
+                // acknowledgement would fail here.
+                post consumerImpl.Mb (ConsumerMessage.ConnectionClosed otherBroker.Connection)
+                post consumerImpl.Mb (ConsumerMessage.AckReceipt %ackRequestId)
+                do! acking.WaitAsync(testTimeout)
+                do! consumer.DisposeAsync().AsTask().WaitAsync(testTimeout)
+            finally
+                connectionPool.CloseAllConnections().Wait(testTimeout) |> ignore
+                (broker :> IDisposable).Dispose()
+        }
+
         testTask "A second close doesn't wait for the one in flight" {
             use broker = new BrokerConnection(clientConfig)
             let! (consumer: ConsumerImpl<byte[]>) = startConsumer broker consumerConfig clientConfig
@@ -747,6 +845,36 @@ let txnInterceptorTests =
                 Expect.equal f.Interceptor.AckExceptions.Count 1 "The interceptor should have been given the failure"
                 Expect.isTrue (f.Interceptor.AckExceptions.[0] :? MessageAcknowledgeException)
                     "The failure should be the one that fails the acknowledgement"
+            })
+        }
+
+        testTask "A lost connection tells the consumer interceptor about a pending transactional acknowledge" {
+            // the consumer stays disconnected: the reconnection waits much longer than the test
+            let consumerClientConfig =
+                { clientConfig with
+                    InitialBackoffInterval = TimeSpan.FromMinutes(5.0)
+                    MaxBackoffInterval = TimeSpan.FromMinutes(5.0) }
+            do! withTxnAckFixtureOn consumerClientConfig (fun f -> task {
+                let acknowledging: Task<unit> = (f.Consumer :> IConsumer<byte[]>).AcknowledgeAsync(f.MsgId, f.Txn)
+                // the broker never answers the acknowledgement
+                let! (_: BaseCommand) = readCommandOf BaseCommand.Type.Ack f.Broker
+                Expect.isEmpty f.Interceptor.AckMessageIds "The acknowledgement is still pending"
+
+                // its receipt can only arrive on the connection that is gone
+                f.Broker.Disconnect()
+                let! _ = expectFailure<ConnectException> acknowledging
+
+                Expect.equal f.Interceptor.AckMessageIds.Count 1
+                    "The pending transactional acknowledgement should have told the interceptor's OnAcknowledge"
+                Expect.equal f.Interceptor.AckMessageIds.[0] f.MsgId
+                    "The interceptor should have been told about the acknowledged message"
+                Expect.equal f.Interceptor.AckExceptions.Count 1 "The interceptor should have been given the failure"
+                Expect.isTrue (f.Interceptor.AckExceptions.[0] :? ConnectException)
+                    "The failure should be the one that fails the acknowledgement"
+
+                // The failed request is no longer pending, so closing the consumer finds nothing to fail again.
+                do! (f.Consumer :> IConsumer<byte[]>).DisposeAsync().AsTask().WaitAsync(testTimeout)
+                Expect.equal f.Interceptor.AckMessageIds.Count 1 "The interceptor should have been told only once"
             })
         }
 
