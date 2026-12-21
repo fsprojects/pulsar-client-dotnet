@@ -126,7 +126,7 @@ NUGET
       System.Threading.Tasks.Extensions (>= 4.5.4)
     System.Threading.Tasks.Extensions (4.6.2)
       System.Runtime.CompilerServices.Unsafe (>= 6.1.1)
-    zlib.net-mutliplatform (1.0.8)
+    zlib.net-mutliplatform (1.0.6)
     ZstdNet (1.4.5)
       System.Memory (>= 4.5.4)
 

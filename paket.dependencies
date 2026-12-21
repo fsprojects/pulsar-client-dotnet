@@ -16,7 +16,7 @@ nuget Pipelines.Sockets.Unofficial
 nuget protobuf-net
 nuget protobuf-net.Reflection
 nuget NETStandard.Library
-nuget zlib.net-mutliplatform
+nuget zlib.net-mutliplatform 1.0.6
 nuget K4os.Compression.LZ4
 nuget Snappy.Standard
 nuget ZstdNet
