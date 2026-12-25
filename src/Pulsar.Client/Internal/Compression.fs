@@ -18,33 +18,46 @@ type ICompressionCodec =
 module internal CompressionCodec =
 
     type ZLibCompression() =
-        let zlibEncode (payload: MemoryStream) =
-            let ms = MemoryStreamManager.GetStream("zlibEncode")
-            let zlib = new ZOutputStream(ms, zlibConst.Z_DEFAULT_COMPRESSION)
-            zlib.FlushMode <- zlibConst.Z_SYNC_FLUSH
-            zlib.Write(payload.ToArray(), 0, int payload.Length)
-            payload.Dispose()
-            ms
+        let encode (payload: MemoryStream) =
+            use input = payload
+            let output = MemoryStreamManager.GetStream("zlibEncode")
+            try
+                use encoder = new ZOutputStream(output, level = zlibConst.Z_DEFAULT_COMPRESSION, leaveOpen = true)
+                encoder.Write(input.ToArray(), 0, int input.Length)
+                encoder.Finish()
+                output
+            with _ ->
+                output.Dispose()
+                reraise()
 
-        let zlibDecode (uncompressedSize: int) (payload: MemoryStream) =
-            let ms = MemoryStreamManager.GetStream("zlibDecode", uncompressedSize)
-            let zlib = new ZOutputStream(ms)
-            zlib.FlushMode <- zlibConst.Z_SYNC_FLUSH
-            zlib.Write(payload.ToArray(), 0, int payload.Length)
-            payload.Dispose()
-            ms
-
-        let zlibDecodeBytes (uncompressedSize: int) (bytes : byte[]) payloadLength =
-            use ms = MemoryStreamManager.GetStream("zlibDecodeBytes", uncompressedSize)
-            use zlib = new ZOutputStream(ms)
-            zlib.FlushMode <- zlibConst.Z_SYNC_FLUSH
-            zlib.Write(bytes, 0, payloadLength)
-            ms.ToArray()
+        let decode (size: int) (bytes: byte[]) length =
+            let output = MemoryStreamManager.GetStream("zlibDecode", size)
+            try
+                use decoder = new ZOutputStream(output, leaveOpen = true)
+                decoder.Write(bytes, 0, length)
+                // Older producers took the payload after Z_SYNC_FLUSH, before finishing the stream.
+                let syncFlushed =
+                    length >= 4 && bytes[length-4] = 0uy && bytes[length-3] = 0uy &&
+                    bytes[length-2] = 255uy && bytes[length-1] = 255uy
+                if syncFlushed || (length = 0 && size = 0) then
+                    decoder.End()
+                else
+                    decoder.Finish()
+                if output.Length <> int64 size then
+                    raise (InvalidDataException("Unexpected uncompressed ZLib payload size"))
+                output
+            with _ ->
+                output.Dispose()
+                reraise()
 
         interface ICompressionCodec with
-            member this.Encode src = zlibEncode src
-            member this.Decode (uncompressedSize, src) = zlibDecode uncompressedSize src
-            member this.Decode (uncompressedSize, src, payloadLength) = zlibDecodeBytes uncompressedSize src payloadLength
+            member this.Encode src = encode src
+            member this.Decode (size, src) =
+                use input = src
+                decode size (input.ToArray()) (int input.Length)
+            member this.Decode (size, src, payloadLength) =
+                use output = decode size src payloadLength
+                output.ToArray()
 
     type LZ4Compression() =
         interface ICompressionCodec with
