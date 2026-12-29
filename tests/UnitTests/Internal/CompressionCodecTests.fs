@@ -71,6 +71,30 @@ let tests =
             Expect.throws "" (fun () -> codec.Decode(6, padded, helloZLib.Length) |> ignore)
         }
 
+        test "ZLib reads 32 KiB sync-flushed payloads across output buffers" {
+            let codec = createCodec CompressionType.ZLib
+            let payload = Array.init (32 * 1024) byte
+            use output = new MemoryStream()
+            use writer = new Compression.ZLibStream(output, Compression.CompressionMode.Compress)
+            writer.Write(payload, 0, payload.Length)
+            writer.Flush()
+            let bytes = output.ToArray()
+            use decoded = codec.Decode(payload.Length, new MemoryStream(bytes))
+            decoded.ToArray() |> Expect.sequenceEqual "Regular message" payload
+            codec.Decode(payload.Length, bytes, bytes.Length)
+            |> Expect.sequenceEqual "Chunked message" payload
+        }
+
+        test "ZLib round-trips a complete stream" {
+            let codec = createCodec CompressionType.ZLib
+            use encoded = codec.Encode(new MemoryStream(helloNone))
+            let bytes = encoded.ToArray()
+            use decoded = codec.Decode(helloNone.Length, encoded)
+            decoded.ToArray() |> Expect.sequenceEqual "Regular message" helloNone
+            codec.Decode(helloNone.Length, bytes, bytes.Length)
+            |> Expect.sequenceEqual "Chunked message" helloNone
+        }
+
         test "ZLib rejects truncated streams and invalid checksums" {
             let codec = createCodec CompressionType.ZLib
             use encoded = codec.Encode(new MemoryStream(helloNone))
