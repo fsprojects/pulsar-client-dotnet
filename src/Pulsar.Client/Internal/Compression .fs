@@ -18,22 +18,32 @@ type ICompressionCodec =
 module internal CompressionCodec =
 
     type ZLibCompression() =
-        
-        let zlib isEncode (capacity: int) (bytes : byte[]) payloadLength =
-            use ms = MemoryStreamManager.GetStream(null, capacity)
-            use zlib =
-                if isEncode then
-                    new ZOutputStream(ms, zlibConst.Z_DEFAULT_COMPRESSION)
-                else
-                    new ZOutputStream(ms)
-            zlib.FlushMode <- zlibConst.Z_SYNC_FLUSH
-            zlib.Write(bytes, 0, payloadLength)
-            ms.ToArray()
-        
+        let decode (size: int) (bytes: byte[]) length =
+            use output = MemoryStreamManager.GetStream("zlibDecode", size)
+            use decoder = new ZOutputStream(output, leaveOpen = true)
+            decoder.Write(bytes, 0, length)
+            // Older producers took the payload after Z_SYNC_FLUSH, before finishing the stream.
+            let syncFlushed =
+                length >= 4 && bytes[length-4] = 0uy && bytes[length-3] = 0uy &&
+                bytes[length-2] = 255uy && bytes[length-1] = 255uy
+            if syncFlushed || (length = 0 && size = 0) then
+                decoder.End()
+            else
+                decoder.Finish()
+            if output.Length <> int64 size then
+                raise (InvalidDataException("Unexpected uncompressed ZLib payload size"))
+            output.ToArray()
+
         interface ICompressionCodec with
-            member this.Encode src = zlib true 0 src src.Length
-            member this.Decode (uncompressedSize, src) = zlib false uncompressedSize src src.Length
-            member this.Decode (uncompressedSize, src, payloadLength) = zlib false uncompressedSize src payloadLength
+            member this.Encode src =
+                use output = MemoryStreamManager.GetStream("zlibEncode")
+                use encoder = new ZOutputStream(output, level = zlibConst.Z_DEFAULT_COMPRESSION, leaveOpen = true)
+                encoder.Write(src, 0, src.Length)
+                encoder.Finish()
+                output.ToArray()
+
+            member this.Decode (size, src) = decode size src src.Length
+            member this.Decode (size, src, payloadLength) = decode size src payloadLength
 
     type LZ4Compression() =
         interface ICompressionCodec with

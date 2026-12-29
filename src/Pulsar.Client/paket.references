@@ -8,7 +8,7 @@ Microsoft.Extensions.Logging.Abstractions
 Microsoft.Bcl.AsyncInterfaces
 protobuf-net
 NETStandard.Library
-zlib.net-mutliplatform
+ZlibCore
 K4os.Compression.LZ4
 Snappy.Standard
 ZstdNet
