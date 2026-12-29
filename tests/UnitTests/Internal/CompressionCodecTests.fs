@@ -5,6 +5,7 @@ open Pulsar.Client.Internal
 open Expecto
 open Expecto.Flip
 open System.Text
+open System.IO
 
 [<Tests>]
 let tests =
@@ -45,12 +46,57 @@ let tests =
             helloNone |> testDecode CompressionType.None
         }
 
-        test "Codec should make ZLib encoding" {
-            helloZLib |> testEncode CompressionType.ZLib
+        test "ZLib writes a complete stream readable by other clients" {
+            let codec = createCodec CompressionType.ZLib
+            let bytes = codec.Encode(helloNone)
+            use encoded = new MemoryStream(bytes)
+            use reader = new Compression.ZLibStream(encoded, Compression.CompressionMode.Decompress)
+            use output = new MemoryStream()
+            reader.CopyTo(output)
+            output.ToArray() |> Expect.sequenceEqual "" helloNone
+            bytes[bytes.Length - 4..] |> Expect.sequenceEqual "Adler-32" [|5uy; 140uy; 1uy; 245uy|]
         }
 
-        test "Codec should make ZLib decoding" {
+        test "ZLib reads legacy sync-flushed messages and chunk buffers" {
             helloZLib |> testDecode CompressionType.ZLib
+            let codec = createCodec CompressionType.ZLib
+            let padded = Array.append helloZLib [|42uy|]
+            codec.Decode(helloNone.Length, padded, helloZLib.Length)
+            |> Expect.sequenceEqual "" helloNone
+            codec.Decode(0, [||], 0) |> Expect.isEmpty ""
+            Expect.throws "" (fun () -> codec.Decode(6, padded, helloZLib.Length) |> ignore)
+        }
+
+        test "ZLib reads 32 KiB sync-flushed payloads across output buffers" {
+            let codec = createCodec CompressionType.ZLib
+            let payload = Array.init (32 * 1024) byte
+            use output = new MemoryStream()
+            use writer = new Compression.ZLibStream(output, Compression.CompressionMode.Compress)
+            writer.Write(payload, 0, payload.Length)
+            writer.Flush()
+            let bytes = output.ToArray()
+            let decoded = codec.Decode(payload.Length, bytes)
+            decoded |> Expect.sequenceEqual "Regular message" payload
+            codec.Decode(payload.Length, bytes, bytes.Length)
+            |> Expect.sequenceEqual "Chunked message" payload
+        }
+
+        test "ZLib round-trips a complete stream" {
+            let codec = createCodec CompressionType.ZLib
+            let bytes = codec.Encode(helloNone)
+            let decoded = codec.Decode(helloNone.Length, bytes)
+            decoded |> Expect.sequenceEqual "Regular message" helloNone
+            codec.Decode(helloNone.Length, bytes, bytes.Length)
+            |> Expect.sequenceEqual "Chunked message" helloNone
+        }
+
+        test "ZLib rejects truncated streams and invalid checksums" {
+            let codec = createCodec CompressionType.ZLib
+            let bytes = codec.Encode(helloNone)
+            let decode length = codec.Decode(helloNone.Length, bytes, length) |> ignore
+            Expect.throws "" (fun () -> decode (bytes.Length - 2))
+            bytes[bytes.Length - 1] <- bytes[bytes.Length - 1] ^^^ 1uy
+            Expect.throws "" (fun () -> decode bytes.Length)
         }
 
         test "Codec should make LZ4 encoding" {
