@@ -803,6 +803,10 @@ and internal ClientCnx (config: PulsarClientConfiguration,
 
 
 
+    let failPendingHandshake () =
+        if initialConnectionTsc.TrySetException(ConnectException("Unable to initiate connection")) then
+            Log.Logger.LogWarning("{0} New connection was aborted", prefix)
+
     let readSocket () =
         backgroundTask {
             Log.Logger.LogDebug("{0} Started read socket", prefix)
@@ -814,8 +818,7 @@ and internal ClientCnx (config: PulsarClientConfiguration,
                     let! result = reader.ReadAsync(socketReadCancellationTokenSource.Token)
                     let buffer = result.Buffer
                     if result.IsCompleted then
-                        if initialConnectionTsc.TrySetException(ConnectException("Unable to initiate connection")) then
-                            Log.Logger.LogWarning("{0} New connection was aborted", prefix)
+                        failPendingHandshake()
                         Log.Logger.LogWarning("{0} Socket was disconnected normally while reading", prefix)
                         post operationsMb ChannelInactive
                         continueLooping <- false
@@ -834,12 +837,11 @@ and internal ClientCnx (config: PulsarClientConfiguration,
                             Log.Logger.LogError("{0} UnknownCommandType {1}, ignoring message", prefix, unknownType)
                             reader.AdvanceTo consumed
             with Flatten ex ->
+                failPendingHandshake()
                 match ex with
                 | :? OperationCanceledException ->
                     Log.Logger.LogInformation("{0} Socket read was cancelled", prefix)
                 | _ ->
-                    if initialConnectionTsc.TrySetException(ConnectException("Unable to initiate connection")) then
-                        Log.Logger.LogWarning("{0} New connection was aborted", prefix)
                     Log.Logger.LogWarning(ex, "{0} Socket was disconnected exceptionally while reading", prefix)
                 post operationsMb ChannelInactive
             Log.Logger.LogDebug("{0} readSocket stopped", prefix)

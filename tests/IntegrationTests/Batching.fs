@@ -282,7 +282,8 @@ let tests =
 
             let client = getClient()
             let topicName = "public/default/topic-" + Guid.NewGuid().ToString("N")
-            let messagesNumber = 5
+            let batchSize = 2
+            let messagesNumber = 3 * batchSize
 
             let! (consumer: IConsumer<byte[]>) =
                 client.NewConsumer()
@@ -296,7 +297,9 @@ let tests =
                     .Topic(topicName)
                     .ProducerName("batch producer")
                     .EnableBatching(true)
-                    .BatchingMaxMessages(messagesNumber / 2)
+                    // Fill each batch by size before the periodic flush can split it.
+                    .BatchingMaxPublishDelay(TimeSpan.FromMinutes(1.0))
+                    .BatchingMaxMessages(batchSize)
                     .BatchingMaxBytes(100)
                     .MaxPendingMessages(1)
                     .BlockIfQueueFull(true)
@@ -311,7 +314,7 @@ let tests =
                 let! (message: Message<byte[]>) = consumer.ReceiveAsync()
                 match message.MessageId.Type with
                 | Batch (index, _) ->
-                    Expect.equal $"Run {i} failed" (i % 2) %index
+                    Expect.equal $"Run {i} failed" (i % batchSize) %index
                 | _ ->
                     failwith "Expected batch message"
 

@@ -25,6 +25,7 @@
     <Compile Include="Api\ProducerBuilderTests.fs" />
     <Compile Include="Api\PulsarClientBuilderTests.fs" />
     <Compile Include="Internal\EndPointResolverTests.fs" />
+    <Compile Include="Internal\ClientCnxTests.fs" />
     <Compile Include="Internal\CompressionCodecTests.fs" />
     <Compile Include="Internal\AcknowledgmentsGroupingTrackerTests.fs" />
     <Compile Include="Internal\ManualInvokeScheduler.fs" />
